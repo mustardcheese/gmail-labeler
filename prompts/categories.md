@@ -64,3 +64,30 @@ archive: yes
 
 Emails pertaining to personal finances: banks, credit cards, transactions,
 statements, balance alerts, and payment reminders or due-date notices.
+
+## Promotions
+archive: yes
+
+Marketing and advertising email: sales, discounts, coupons, product launches,
+newsletters from stores and brands, "we miss you" and re-engagement mail,
+course or upgrade pitches, and event or ticket marketing. A receipt or a
+shipping notice from a store is Purchases, not Promotions.
+
+## Notifications
+archive: yes
+
+Automated notifications from apps, platforms, and services that aren't
+security, purchases, finances, or jobs.
+
+### Social
+Notifications from social networks and messaging apps: Instagram, Facebook,
+LinkedIn, X/Twitter, Snapchat, Discord, Reddit, and similar — friend and
+follow requests, "you have new messages", "catch up on what you missed",
+mentions, and digests. Social-style notices from other apps (such as a Venmo
+friend request) count too.
+
+### Updates
+Other automated service notices: account and policy updates, terms-of-service
+changes, "action required" account notices from services, product or app
+update notices, price-tracking alerts, and club or organization mailing-list
+announcements that aren't personal mail from a real person.

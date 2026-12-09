@@ -173,3 +173,24 @@ State lives in `~/.config/gmail-labeler/state.db`, in three tables:
 - **`meta`** — holds `last_checked`, the start time of the last complete run;
   each run searches from a day before it. Installs from before this existed
   start from their first processed message.
+
+## Running on Blob
+
+On Blob, the sorter runs without your laptop, and each email is sorted once, as
+it arrives:
+
+- **Gmail sorter (watches inbox)**, a Blob function built from
+  `blob/sorter.mjs`, checks Gmail's change feed every minute. It costs no model
+  calls. It remembers what it has already handled, so no email is classified
+  twice, and it learns each sender: once a sender's last 3 emails all got the
+  same label (and you never moved one out), their next ones are labeled
+  directly, with no model call. Jobs mail is never sorted this way. Every 15
+  minutes it also sweeps the inbox for anything left unsorted.
+- **Gmail sorter (on arrival)**, a Blob automation on Haiku, classifies only the
+  emails the function hands it, using `prompts/categories.md`. Mail that fits
+  no category gets the hidden `Sorter/Seen` label and stays in the inbox, so
+  it's never sent again.
+
+After editing `prompts/categories.md`, rebuild the function and ask Blob to
+deploy it (`blob/build.sh` inlines the categories). New labels are created
+automatically on the next run.

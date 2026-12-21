@@ -180,16 +180,26 @@ On Blob, the sorter runs without your laptop, and each email is sorted once, as
 it arrives:
 
 - **Gmail sorter (watches inbox)**, a Blob function built from
-  `blob/sorter.mjs`, checks Gmail's change feed every minute. It costs no model
-  calls. It remembers what it has already handled, so no email is classified
-  twice, and it learns each sender: once a sender's last 3 emails all got the
-  same label (and you never moved one out), their next ones are labeled
-  directly, with no model call. Jobs mail is never sorted this way. Every 15
-  minutes it also sweeps the inbox for anything left unsorted.
-- **Gmail sorter (on arrival)**, a Blob automation on Haiku, classifies only the
-  emails the function hands it, using `prompts/categories.md`. Mail that fits
-  no category gets the hidden `Sorter/Seen` label and stays in the inbox, so
-  it's never sent again.
+  `blob/sorter.mjs`, checks Gmail's change feed every minute. It makes no model
+  calls, remembers what it has already handled (no email is classified twice),
+  and learns each sender: after 3 emails from a sender all got the same label,
+  their next ones are labeled directly. Jobs mail is never sorted this way.
+  Every 15 minutes it also sweeps the inbox for anything left unsorted.
+- **Gmail sorter (on arrival)**, a Blob automation on Sonnet, classifies only
+  the emails the function hands it, using `prompts/categories.md`. Mail that
+  fits no category gets the hidden `Sorter/Seen` label and stays in the inbox.
+
+### Fixing mistakes (it learns from them)
+
+- **Wrong label?** Move the email to the right label in Gmail, or back to the
+  Inbox. Within a minute the sorter tidies its labels, sorts that sender's
+  future mail the same way, and shows the classifier your recent corrections
+  as examples, so similar mail from other senders goes there too. Corrected
+  emails carry the hidden `Sorter/Corrected` label, which is how the memory is
+  rebuilt if it's ever reset.
+- **Review label:** when the classifier isn't sure, it files its best guess
+  and adds `Review`. Remove `Review` to confirm the guess, or move the email to
+  correct it.
 
 After editing `prompts/categories.md`, rebuild the function and ask Blob to
 deploy it (`blob/build.sh` inlines the categories). New labels are created

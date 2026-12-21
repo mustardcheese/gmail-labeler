@@ -1,38 +1,57 @@
 // Gmail sorter for Blob: watches the inbox every minute and sorts each new
 // email once, as it arrives. No model runs here; it remembers what it has seen
 // and hands only new, unsorted mail to the "Gmail sorter (on arrival)"
-// automation (Haiku), which classifies it with prompts/categories.md.
+// automation, which classifies it with prompts/categories.md.
 //
-// Memory (the sync's checkpoint):
-//   historyId  where Gmail's change feed was last read, so nothing is read twice
-//   sent       emails handed to the classifier, with how often (a sweep retries
-//              any that are still unsorted after 20 minutes, at most 3 times)
-//   done       emails sorted, and by whom (classifier or sender memory)
-//   senders    what each sender's mail was sorted as. Once a sender's last 3
-//              emails all landed in the same label (and you never moved one
-//              out), its next ones are sorted here with no model call at all.
-//              Jobs is never sorted this way, since one sender (Greenhouse,
-//              Workday) sends interviews and rejections alike.
+// It learns from you:
+//   - Move a sorted email to the right label (or back to the inbox) in Gmail.
+//     That's a correction: the sorter tidies the email's labels, remembers that
+//     sender's mail goes there from now on, and shows the classifier your
+//     recent corrections as examples so it doesn't repeat the mistake on
+//     similar mail from other senders.
+//   - Emails the classifier is unsure of get their best-guess label plus
+//     "Review". Clearing "Review" confirms the guess; moving the email
+//     corrects it.
+//
+// Memory (the sync's checkpoint, rebuilt from Gmail if it's ever lost):
+//   historyId  where Gmail's change feed was last read
+//   sent       emails handed to the classifier (a sweep retries stragglers)
+//   done       emails sorted: by whom, and as what
+//   senders    what each sender's mail is sorted as. After 3 consistent emails,
+//              or one correction of yours, that sender's next emails are
+//              sorted here with no model call. Jobs is never sorted this way
+//              (one sender sends interviews and rejections alike); its
+//              corrections go to the classifier as hints instead.
+//   fixes      your recent corrections, sent to the classifier as examples.
+//              Corrected emails also carry the hidden Sorter/Corrected label,
+//              so these survive a reset.
 //
 // Build: blob/build.sh (inlines categories.md and the webhook URL).
 import { createSync } from "blob";
 
 const CATEGORIES_MD = __CATEGORIES_MD__;
 const WEBHOOK = __WEBHOOK_URL__;
-const SEEN_LABEL = "Sorter/Seen"; // hidden: marks mail the classifier left in the inbox
+const SEEN_LABEL = "Sorter/Seen"; // hidden: mail that belongs in the inbox
+const CORRECTED_LABEL = "Sorter/Corrected"; // hidden: emails you corrected
+const REVIEW_LABEL = "Review"; // visible: the classifier wasn't sure
+const OTHER = "Inbox";
 const NO_SHORTCUT = new Set(["Jobs"]);
 const SHORTCUT_AFTER = 3;
 const SWEEP_EVERY_MS = 15 * 60 * 1000;
 const RETRY_AFTER_MS = 20 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
-const BATCH = 10; // a webhook delivery holds about 12 KB, so keep each hand-off small
-const KEEP_MS = 10 * 24 * 3600 * 1000;
+const BATCH = 8; // a webhook delivery holds about 12 KB, so keep each hand-off small
+const FIXES_SENT = 15;
+const FIXES_KEPT = 60;
+const KEEP_MS = 14 * 24 * 3600 * 1000;
 const MAX_SENDERS = 4000;
 
 const body = (r) => (r && typeof r === "object" && "data" in r && !("messages" in r) && !("payload" in r) && !("labels" in r) && !("history" in r) && !("historyId" in r) ? r.data : r);
 const header = (msg, name) => (msg.payload?.headers || []).find((h) => h.name.toLowerCase() === name)?.value || "";
 const clean = (t, n) => (t || "").replace(/[\u034f\u200b-\u200f\u2060\ufeff\u00ad]/g, "").replace(/\s+/g, " ").trim().slice(0, n);
 const senderKey = (from) => ((from.match(/<([^>]+)>/) || [, from])[1] || "").trim().toLowerCase();
+const searchName = (n) => n.toLowerCase().replace(/[\/ ]/g, "-");
+const show = (c, sub) => (c === OTHER ? "Inbox (personal)" : sub ? `${c}/${sub}` : c);
 
 function parseCategories(md) {
   const cats = [];
@@ -59,69 +78,79 @@ async function gmail(blob, method, endpoint, extra = {}) {
 async function ensureLabels(blob, cats) {
   const want = [];
   for (const c of cats) { want.push(c.name); for (const s of c.subs) want.push(`${c.name}/${s.name}`); }
+  const hiddenNames = new Set(["Sorter", SEEN_LABEL, CORRECTED_LABEL]);
   const list = (await gmail(blob, "get", "/labels")).labels || [];
   const ids = Object.fromEntries(list.map((l) => [l.name, l.id]));
-  for (const name of [...want, SEEN_LABEL]) {
-    if (ids[name]) continue;
-    const hidden = name === SEEN_LABEL || name === "Sorter";
-    if (name.includes("/") && !ids[name.split("/")[0]]) {
-      const parent = name.split("/")[0];
-      const p = await gmail(blob, "post", "/labels", { data: { name: parent, labelListVisibility: hidden ? "labelHide" : "labelShow", messageListVisibility: hidden ? "hide" : "show" } });
-      ids[parent] = p.id;
-    }
+  const make = async (name) => {
+    const hidden = hiddenNames.has(name);
     const made = await gmail(blob, "post", "/labels", { data: { name, labelListVisibility: hidden ? "labelHide" : "labelShow", messageListVisibility: hidden ? "hide" : "show" } });
     ids[name] = made.id;
     blob.log(`created label ${name}`);
+  };
+  for (const name of [...want, SEEN_LABEL, CORRECTED_LABEL, REVIEW_LABEL]) {
+    if (ids[name]) continue;
+    const parent = name.includes("/") ? name.split("/")[0] : null;
+    if (parent && !ids[parent]) await make(parent);
+    await make(name);
   }
   return ids;
 }
 
 export default createSync({
-  description: "Every minute: new Gmail inbox mail -> sorted once (sender memory, else the Haiku classifier automation)",
+  description: "Every minute: new Gmail inbox mail -> sorted once (sender memory, else the classifier automation); learns from your corrections",
   frequency: "every 1 minute",
   checkpointVersion: 1,
   models: { SortRun: {} },
   exec: async (blob) => {
     const now = Date.now();
     const cats = parseCategories(CATEGORIES_MD);
+    const catByName = Object.fromEntries(cats.map((c) => [c.name, c]));
     const ids = await ensureLabels(blob, cats);
     const byId = {}; // label id -> {cat, sub}
     for (const c of cats) {
       byId[ids[c.name]] = { cat: c.name, sub: null };
       for (const s of c.subs) byId[ids[`${c.name}/${s.name}`]] = { cat: c.name, sub: s.name };
     }
-    const parentIds = new Set(cats.map((c) => ids[c.name]));
-    const seenId = ids[SEEN_LABEL];
+    const ourIds = new Set(Object.keys(byId));
+    const seenId = ids[SEEN_LABEL], correctedId = ids[CORRECTED_LABEL], reviewId = ids[REVIEW_LABEL];
+    const labelsFor = (c, sub) => (c === OTHER ? [seenId] : [ids[c], ...(sub ? [ids[`${c}/${sub}`]] : [])]);
+    const readLabels = (labelIds) => {
+      let cat = null, sub = null;
+      for (const l of labelIds) { const m = byId[l]; if (m) { cat = m.cat; if (m.sub) sub = m.sub; } }
+      if (!cat && labelIds.includes(seenId)) cat = OTHER;
+      return { cat, sub };
+    };
 
     const cp = (await blob.getCheckpoint()) || {};
     const sent = cp.sent || {};
     const done = cp.done || {};
     const senders = cp.senders || {};
+    const fixes = cp.fixes || [];
     let historyId = cp.historyId;
     let lastSweep = cp.lastSweep || 0;
-    const candidates = new Set(cp.queue || []); // left over from the last run
+    const candidates = new Set(cp.queue || []);
+    const corrections = new Map(); // id -> {cat, sub}
 
-    const learn = (id, labelIds) => {
-      const rec = sent[id] || done[id];
-      if (!rec || rec.by === "memory") return;
-      const key = rec.s;
-      if (!key) return;
-      let cat = null, sub = null;
-      for (const l of labelIds) {
-        const m = byId[l];
-        if (!m) continue;
-        cat = m.cat;
-        if (m.sub) sub = m.sub;
-      }
-      if (labelIds.includes(seenId)) cat = "other";
-      if (!cat) return;
+    const count = (key, c, sub) => {
+      if (!key || !c) return;
       const prev = senders[key];
-      senders[key] = prev && prev.c === cat && prev.sub === sub
-        ? { ...prev, n: prev.n + 1, t: now }
-        : { c: cat, sub, n: 1, bad: prev?.bad || false, t: now };
-      done[id] = { s: key, by: "classifier", t: now };
-      delete sent[id];
+      if (prev?.fixed && (prev.c !== c || prev.sub !== sub)) return; // your correction wins
+      senders[key] = prev && prev.c === c && prev.sub === sub ? { ...prev, n: prev.n + 1, t: now } : { c, sub, n: 1, t: now };
     };
+
+    // 0. Fresh memory (first run, or a reset): rebuild your corrections from Gmail.
+    if (!historyId) {
+      const list = await gmail(blob, "get", "/messages", { params: { q: `label:${searchName(CORRECTED_LABEL)}`, maxResults: FIXES_KEPT } });
+      for (const m of (list.messages || []).reverse()) {
+        const msg = await gmail(blob, "get", `/messages/${m.id}`, { params: { format: "metadata", metadataHeaders: ["From", "Subject"] } });
+        const { cat, sub } = readLabels(msg.labelIds || []);
+        if (!cat) continue;
+        const from = header(msg, "from");
+        senders[senderKey(from)] = { c: cat, sub, n: SHORTCUT_AFTER, fixed: true, t: now };
+        fixes.push({ from: clean(from, 60), subject: clean(header(msg, "subject"), 80), now: show(cat, sub) });
+      }
+      if (fixes.length) blob.log(`rebuilt ${fixes.length} corrections from Gmail`);
+    }
 
     // 1. Gmail's change feed since last time.
     if (historyId) {
@@ -134,11 +163,26 @@ export default createSync({
               const l = a.message.labelIds || [];
               if (l.includes("INBOX") && !l.includes("SENT") && !l.includes("DRAFT") && !l.includes("SPAM")) candidates.add(a.message.id);
             }
-            for (const a of rec.labelsAdded || []) learn(a.message.id, a.labelIds || []);
+            for (const a of rec.labelsAdded || []) {
+              const id = a.message.id, added = a.labelIds || [];
+              const { cat, sub } = readLabels(added);
+              if (sent[id]) {
+                // The classifier's answer.
+                if (!cat) continue;
+                const review = added.includes(reviewId);
+                done[id] = { s: sent[id].s, c: cat, sub, t: now, by: "model", rv: review };
+                if (!review) count(sent[id].s, cat, sub);
+                delete sent[id];
+                continue;
+              }
+              const d = done[id];
+              if (!d) continue;
+              if (added.includes("INBOX") && d.c !== OTHER) corrections.set(id, { cat: OTHER, sub: null });
+              else if (cat && cat !== OTHER && (cat !== d.c || (sub && sub !== d.sub))) corrections.set(id, { cat, sub });
+            }
             for (const r of rec.labelsRemoved || []) {
-              // You moved a sorted email out of its label: stop trusting that sender.
               const d = done[r.message.id];
-              if (d && (r.labelIds || []).some((l) => parentIds.has(l)) && senders[d.s]) senders[d.s].bad = true;
+              if (d && d.rv && (r.labelIds || []).includes(reviewId)) { d.rv = false; count(d.s, d.c, d.sub); } // you confirmed the guess
             }
           }
           pageToken = h.nextPageToken;
@@ -152,15 +196,39 @@ export default createSync({
     }
     if (!historyId) historyId = (await gmail(blob, "get", "/profile")).historyId;
 
-    // 2. Sweep: anything still unsorted in the inbox (first run, missed feed, or a classifier run that failed).
+    // 2. Learn from your corrections, and tidy those emails' labels.
+    for (const [id, to] of corrections) {
+      const d = done[id];
+      let msg;
+      try { msg = await gmail(blob, "get", `/messages/${id}`, { params: { format: "metadata", metadataHeaders: ["From", "Subject"] } }); } catch { continue; }
+      let { cat, sub } = to;
+      if (cat !== OTHER && catByName[cat].subs.length && !sub) {
+        // You moved it to a parent label alone: keep the sub-label it already had there, if any.
+        sub = readLabels(msg.labelIds || []).cat === cat ? readLabels(msg.labelIds || []).sub : null;
+      }
+      const from = header(msg, "from");
+      const key = senderKey(from);
+      const keep = new Set(labelsFor(cat, sub));
+      const remove = [...(msg.labelIds || [])].filter((l) => (ourIds.has(l) || l === seenId || l === reviewId) && !keep.has(l));
+      const archive = cat !== OTHER && catByName[cat].archive;
+      if (archive) remove.push("INBOX");
+      await gmail(blob, "post", `/messages/${id}/modify`, { data: { addLabelIds: [...keep, correctedId], removeLabelIds: remove } });
+      fixes.push({ from: clean(from, 60), subject: clean(header(msg, "subject"), 80), was: show(d.c, d.sub), now: show(cat, sub), t: now });
+      senders[key] = { c: cat, sub, n: SHORTCUT_AFTER, fixed: true, t: now };
+      done[id] = { ...d, c: cat, sub, by: "you", rv: false, t: now };
+      blob.log(`correction: ${key} ${show(d.c, d.sub)} -> ${show(cat, sub)}`);
+    }
+    fixes.splice(0, Math.max(0, fixes.length - FIXES_KEPT));
+
+    // 3. Sweep: anything still unsorted in the inbox (missed feed, or a classifier run that failed).
     if (now - lastSweep > SWEEP_EVERY_MS) {
-      const q = "in:inbox newer_than:7d " + [...cats.map((c) => c.name), SEEN_LABEL].map((n) => `-label:${n.toLowerCase().replace(/[\/ ]/g, "-")}`).join(" ");
+      const q = "in:inbox newer_than:7d " + [...cats.map((c) => c.name), SEEN_LABEL].map((n) => `-label:${searchName(n)}`).join(" ");
       const list = await gmail(blob, "get", "/messages", { params: { q, maxResults: 200 } });
       for (const m of list.messages || []) candidates.add(m.id);
       lastSweep = now;
     }
 
-    // 3. Sort each candidate once.
+    // 4. Sort each candidate once: by sender memory where it's sure, else by the classifier.
     const batch = [];
     const queue = [];
     let byMemory = 0;
@@ -171,37 +239,44 @@ export default createSync({
       if (batch.length >= BATCH) { queue.push(id); continue; }
       let msg;
       try {
-        msg = await gmail(blob, "get", `/messages/${id}`, { params: { format: "metadata", metadataHeaders: ["From", "Subject", "Date"] } });
+        msg = await gmail(blob, "get", `/messages/${id}`, { params: { format: "metadata", metadataHeaders: ["From", "Subject"] } });
       } catch { continue; } // deleted since
       const l = msg.labelIds || [];
-      if (!l.includes("INBOX") || l.includes(seenId) || l.some((x) => parentIds.has(x))) { delete sent[id]; continue; }
+      if (!l.includes("INBOX") || l.includes(seenId) || l.some((x) => ourIds.has(x))) { delete sent[id]; continue; }
       const from = header(msg, "from");
       const key = senderKey(from);
       const mem = senders[key];
-      const cat = mem && cats.find((c) => c.name === mem.c);
-      if (cat && !mem.bad && mem.n >= SHORTCUT_AFTER && !NO_SHORTCUT.has(mem.c) && (!cat.subs.length || mem.sub)) {
-        const add = [ids[cat.name], ...(mem.sub ? [ids[`${cat.name}/${mem.sub}`]] : [])];
-        await gmail(blob, "post", `/messages/${id}/modify`, { data: { addLabelIds: add, removeLabelIds: cat.archive ? ["INBOX"] : [] } });
-        done[id] = { s: key, by: "memory", t: now };
+      const cat = mem && (mem.c === OTHER ? { name: OTHER, subs: [], archive: false } : catByName[mem.c]);
+      const sure = cat && (!mem.bad || mem.fixed) && mem.n >= SHORTCUT_AFTER && !NO_SHORTCUT.has(mem.c) && (!cat.subs.length || mem.sub) && (mem.c !== OTHER || mem.fixed);
+      if (sure) {
+        await gmail(blob, "post", `/messages/${id}/modify`, { data: { addLabelIds: labelsFor(mem.c, mem.sub), removeLabelIds: cat.archive ? ["INBOX"] : [] } });
+        done[id] = { s: key, c: mem.c, sub: mem.sub, by: "memory", t: now };
         delete sent[id];
         byMemory++;
-        blob.log(`memory: ${key} -> ${cat.name}${mem.sub ? "/" + mem.sub : ""}`);
+        blob.log(`memory: ${key} -> ${show(mem.c, mem.sub)}`);
         continue;
       }
-      batch.push({ messageId: id, from: clean(from, 100), subject: clean(header(msg, "subject"), 150), snippet: clean(msg.snippet, 160) });
+      const e = { messageId: id, from: clean(from, 90), subject: clean(header(msg, "subject"), 140), snippet: clean(msg.snippet, 150) };
+      if (mem) e.senderBefore = `${show(mem.c, mem.sub)}${mem.fixed ? " (Elliot's correction)" : ` x${mem.n}`}`;
+      batch.push(e);
       sent[id] = { s: key, t: now, n: (s?.n || 0) + 1 };
     }
 
-    // 4. Hand the rest to the classifier automation, all in one go.
+    // 5. Hand the rest to the classifier automation, all in one go.
     if (batch.length) {
       const labels = cats.map((c) => ({
         category: c.name, id: ids[c.name], archive: c.archive,
         subcategories: c.subs.map((s) => ({ name: s.name, id: ids[`${c.name}/${s.name}`] })),
       }));
+      const recent = fixes.slice(-FIXES_SENT).map((f) => `${f.from} | ${f.subject} -> ${f.now}${f.was ? ` (was ${f.was})` : ""}`);
       const r = await fetch(WEBHOOK, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source: "gmail-sorter", seenLabelId: seenId, labels, categories: CATEGORIES_MD.slice(CATEGORIES_MD.indexOf("\n## ") + 1), emails: batch }),
+        body: JSON.stringify({
+          source: "gmail-sorter", seenLabelId: seenId, reviewLabelId: reviewId, labels,
+          categories: CATEGORIES_MD.slice(CATEGORIES_MD.indexOf("\n## ") + 1),
+          corrections: recent, emails: batch,
+        }),
       });
       if (!r.ok) {
         for (const e of batch) { const s = sent[e.messageId]; if (s) s.n -= 1, s.t = 0; }
@@ -209,12 +284,12 @@ export default createSync({
       }
     }
 
-    // 5. Forget what's old; keep the sender memory bounded.
+    // 6. Forget what's old; keep the sender memory bounded (your corrections are kept longest).
     for (const m of [sent, done]) for (const [k, v] of Object.entries(m)) if (now - v.t > KEEP_MS) delete m[k];
     const keys = Object.keys(senders);
-    if (keys.length > MAX_SENDERS) keys.sort((a, b) => senders[a].t - senders[b].t).slice(0, keys.length - MAX_SENDERS).forEach((k) => delete senders[k]);
+    if (keys.length > MAX_SENDERS) keys.sort((a, b) => (senders[a].fixed - senders[b].fixed) || senders[a].t - senders[b].t).slice(0, keys.length - MAX_SENDERS).forEach((k) => delete senders[k]);
 
-    blob.log(`new ${candidates.size}, to classifier ${batch.length}, queued ${queue.length}, by sender memory ${byMemory}, senders known ${Object.keys(senders).length}`);
-    await blob.saveCheckpoint({ historyId, sent, done, senders, lastSweep, queue: queue.slice(0, 500) });
+    blob.log(`new ${candidates.size}, to classifier ${batch.length}, queued ${queue.length}, by sender memory ${byMemory}, corrections ${corrections.size}, senders known ${Object.keys(senders).length}`);
+    await blob.saveCheckpoint({ historyId, sent, done, senders, fixes, lastSweep, queue: queue.slice(0, 500) });
   },
 });

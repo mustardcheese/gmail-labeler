@@ -201,6 +201,21 @@ it arrives:
   and adds `Review`. Remove `Review` to confirm the guess, or move the email to
   correct it.
 
+### Who pays for the classifier
+
+The watcher itself costs nothing; only the classifier uses a model. Three ways
+to run it, switched by asking Blob:
+
+| Mode | Who pays | What changes |
+|---|---|---|
+| Blob credits (current) | Blob | The automation runs an `anthropic:` model (Sonnet). |
+| Claude plan | Your Claude subscription | The automation's model becomes `claude:claude-sonnet-5-5` (Claude Code). Nothing else changes. |
+| OpenRouter | Your OpenRouter key, per email | The function calls OpenRouter itself (`SORTER_BACKEND=openrouter`, `OPENROUTER_MODEL=<slug>`), with the `OPENROUTER_API_KEY` secret; no sessions run. |
+
+With an OpenRouter key set up, Blob mode also falls back to OpenRouter for any
+email the automation hasn't sorted within 20 minutes (for example, when Blob
+credits run out), so mail keeps getting sorted either way.
+
 After editing `prompts/categories.md`, rebuild the function and ask Blob to
 deploy it (`blob/build.sh` inlines the categories). New labels are created
 automatically on the next run.

@@ -31,6 +31,15 @@ import { createSync } from "blob";
 
 const CATEGORIES_MD = __CATEGORIES_MD__;
 const WEBHOOK = __WEBHOOK_URL__;
+// Who classifies (blob/build.sh sets these):
+//   "blob"        the "Gmail sorter (on arrival)" automation. Its model decides who pays:
+//                 an anthropic: model runs on Blob credits, a claude: model on your Claude plan.
+//   "openrouter"  this function calls OpenRouter itself, with your key (secret OPENROUTER_API_KEY),
+//                 one small request per email; no session at all.
+// With an OpenRouter key set up, "blob" also falls back to OpenRouter for any email the
+// automation hasn't sorted within 20 minutes (credits ran out, a run failed).
+const BACKEND = __BACKEND__;
+const OPENROUTER_MODEL = __OPENROUTER_MODEL__; // null: no OpenRouter key set up
 const SEEN_LABEL = "Sorter/Seen"; // hidden: mail that belongs in the inbox
 const CORRECTED_LABEL = "Sorter/Corrected"; // hidden: emails you corrected
 const REVIEW_LABEL = "Review"; // visible: the classifier wasn't sure
@@ -51,6 +60,7 @@ const header = (msg, name) => (msg.payload?.headers || []).find((h) => h.name.to
 const clean = (t, n) => (t || "").replace(/[\u034f\u200b-\u200f\u2060\ufeff\u00ad]/g, "").replace(/\s+/g, " ").trim().slice(0, n);
 const senderKey = (from) => ((from.match(/<([^>]+)>/) || [, from])[1] || "").trim().toLowerCase();
 const searchName = (n) => n.toLowerCase().replace(/[\/ ]/g, "-");
+const fixLine = (f) => `${f.from} | ${f.subject} -> ${f.now}${f.was ? ` (was ${f.was})` : ""}`;
 const show = (c, sub) => (c === OTHER ? "Inbox (personal)" : sub ? `${c}/${sub}` : c);
 
 function parseCategories(md) {
@@ -94,6 +104,47 @@ async function ensureLabels(blob, cats) {
     await make(name);
   }
   return ids;
+}
+
+function systemPrompt(fixes) {
+  const md = CATEGORIES_MD.slice(CATEGORIES_MD.indexOf("\n## ") + 1);
+  return [
+    "You sort emails for Elliot's personal Gmail inbox. Pick exactly one category from the categories below (## is a category, ### a subcategory of the one above it; the text under each heading defines it).",
+    "When the category has subcategories, pick exactly one (Jobs: Unsure when unclear; Notifications: Updates unless it's social). Otherwise subcategory is null.",
+    `Use category "${OTHER}" for mail that fits none: personal email from a real person (a professor or classmate writing personally), which stays in the inbox.`,
+    "confidence is \"low\" when two categories fit about equally, when it might be personal mail from a real person, or when it's job-related and could matter (an interview, an assessment, an offer) but you can't tell which; otherwise \"high\".",
+    "Elliot's own corrections outrank the category text: sort an email like a corrected one (same sender, same service, or the same kind of mail) the way he did. senderBefore says how this sender's mail was sorted before; \"(Elliot's correction)\" is his decision.",
+    "", md,
+    ...(fixes.length ? ["", "Elliot's corrections (from | subject -> right label (was wrong label)), newest last:", ...fixes] : []),
+  ].join("\n");
+}
+
+async function classifyOpenRouter(blob, cats, fixes, e) {
+  const names = [...cats.map((c) => c.name), OTHER];
+  const subs = [...new Set(cats.flatMap((c) => c.subs.map((s) => s.name)))];
+  const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${await blob.secret("OPENROUTER_API_KEY")}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: OPENROUTER_MODEL,
+      messages: [
+        { role: "system", content: systemPrompt(fixes) },
+        { role: "user", content: `From: ${e.from}\nSubject: ${e.subject}\nSnippet: ${e.snippet}${e.senderBefore ? `\nsenderBefore: ${e.senderBefore}` : ""}` },
+      ],
+      response_format: { type: "json_schema", json_schema: { name: "sort", strict: true, schema: {
+        type: "object", additionalProperties: false, required: ["category", "subcategory", "confidence"],
+        properties: { category: { type: "string", enum: names }, subcategory: { anyOf: [{ type: "string", enum: subs }, { type: "null" }] }, confidence: { type: "string", enum: ["high", "low"] } },
+      } } },
+      temperature: 0,
+    }),
+  });
+  if (!r.ok) throw new Error(`OpenRouter: HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
+  const text = (await r.json()).choices?.[0]?.message?.content || "";
+  const out = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+  const cat = cats.find((c) => c.name === out.category);
+  if (!cat) return { c: OTHER, sub: null, low: out.confidence === "low" };
+  const sub = cat.subs.find((s) => s.name === out.subcategory)?.name || (cat.subs.length ? (cat.subs.find((s) => /unsure|updates/i.test(s.name)) || cat.subs[0]).name : null);
+  return { c: cat.name, sub, low: out.confidence === "low" };
 }
 
 export default createSync({
@@ -231,12 +282,12 @@ export default createSync({
     // 4. Sort each candidate once: by sender memory where it's sure, else by the classifier.
     const batch = [];
     const queue = [];
-    let byMemory = 0;
+    let byMemory = 0, byOpenRouter = 0;
     for (const id of candidates) {
       if (done[id]) continue;
       const s = sent[id];
       if (s && (now - s.t < RETRY_AFTER_MS || s.n >= MAX_ATTEMPTS)) continue;
-      if (batch.length >= BATCH) { queue.push(id); continue; }
+      if (batch.length >= BATCH || byOpenRouter >= 25) { queue.push(id); continue; }
       let msg;
       try {
         msg = await gmail(blob, "get", `/messages/${id}`, { params: { format: "metadata", metadataHeaders: ["From", "Subject"] } });
@@ -258,6 +309,23 @@ export default createSync({
       }
       const e = { messageId: id, from: clean(from, 90), subject: clean(header(msg, "subject"), 140), snippet: clean(msg.snippet, 150) };
       if (mem) e.senderBefore = `${show(mem.c, mem.sub)}${mem.fixed ? " (Elliot's correction)" : ` x${mem.n}`}`;
+      if (OPENROUTER_MODEL && (BACKEND === "openrouter" || s)) {
+        // OpenRouter sorts it: always in openrouter mode, or as the fallback for an email
+        // the Blob classifier didn't sort on its first try.
+        try {
+          const g = await classifyOpenRouter(blob, cats, fixes.slice(-FIXES_SENT).map(fixLine), e);
+          const cat = catByName[g.c];
+          await gmail(blob, "post", `/messages/${id}/modify`, { data: { addLabelIds: [...labelsFor(g.c, g.sub), ...(g.low ? [reviewId] : [])], removeLabelIds: cat?.archive ? ["INBOX"] : [] } });
+          done[id] = { s: key, c: g.c, sub: g.sub, by: "openrouter", rv: g.low, t: now };
+          if (!g.low) count(key, g.c, g.sub);
+          delete sent[id];
+          byOpenRouter++;
+          continue;
+        } catch (err) {
+          blob.log(`openrouter failed: ${String(err).slice(0, 200)}`);
+          if (BACKEND === "openrouter") { sent[id] = { s: key, t: now, n: (s?.n || 0) + 1 }; continue; }
+        }
+      }
       batch.push(e);
       sent[id] = { s: key, t: now, n: (s?.n || 0) + 1 };
     }
@@ -268,7 +336,7 @@ export default createSync({
         category: c.name, id: ids[c.name], archive: c.archive,
         subcategories: c.subs.map((s) => ({ name: s.name, id: ids[`${c.name}/${s.name}`] })),
       }));
-      const recent = fixes.slice(-FIXES_SENT).map((f) => `${f.from} | ${f.subject} -> ${f.now}${f.was ? ` (was ${f.was})` : ""}`);
+      const recent = fixes.slice(-FIXES_SENT).map(fixLine);
       const r = await fetch(WEBHOOK, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -289,7 +357,7 @@ export default createSync({
     const keys = Object.keys(senders);
     if (keys.length > MAX_SENDERS) keys.sort((a, b) => (senders[a].fixed - senders[b].fixed) || senders[a].t - senders[b].t).slice(0, keys.length - MAX_SENDERS).forEach((k) => delete senders[k]);
 
-    blob.log(`new ${candidates.size}, to classifier ${batch.length}, queued ${queue.length}, by sender memory ${byMemory}, corrections ${corrections.size}, senders known ${Object.keys(senders).length}`);
+    blob.log(`new ${candidates.size}, to classifier ${batch.length}, queued ${queue.length}, by sender memory ${byMemory}, by openrouter ${byOpenRouter}, corrections ${corrections.size}, senders known ${Object.keys(senders).length}`);
     await blob.saveCheckpoint({ historyId, sent, done, senders, fixes, lastSweep, queue: queue.slice(0, 500) });
   },
 });

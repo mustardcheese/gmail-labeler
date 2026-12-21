@@ -40,6 +40,10 @@ const WEBHOOK = __WEBHOOK_URL__;
 // automation hasn't sorted within 20 minutes (credits ran out, a run failed).
 const BACKEND = __BACKEND__;
 const OPENROUTER_MODEL = __OPENROUTER_MODEL__; // null: no OpenRouter key set up
+// Alert automations, each named as the text Elliot gets and texting him when fired (no model
+// needed, so they work with Blob credits out): {fallback: url, stuck: url}.
+const ALERT_WEBHOOKS = __ALERT_WEBHOOKS__;
+const ALERT_EVERY_MS = 24 * 3600 * 1000; // at most one text a day per kind of problem
 const SEEN_LABEL = "Sorter/Seen"; // hidden: mail that belongs in the inbox
 const CORRECTED_LABEL = "Sorter/Corrected"; // hidden: emails you corrected
 const REVIEW_LABEL = "Review"; // visible: the classifier wasn't sure
@@ -282,7 +286,7 @@ export default createSync({
     // 4. Sort each candidate once: by sender memory where it's sure, else by the classifier.
     const batch = [];
     const queue = [];
-    let byMemory = 0, byOpenRouter = 0;
+    let byMemory = 0, byOpenRouter = 0, fellBack = 0, stuck = 0;
     for (const id of candidates) {
       if (done[id]) continue;
       const s = sent[id];
@@ -317,12 +321,14 @@ export default createSync({
           const cat = catByName[g.c];
           await gmail(blob, "post", `/messages/${id}/modify`, { data: { addLabelIds: [...labelsFor(g.c, g.sub), ...(g.low ? [reviewId] : [])], removeLabelIds: cat?.archive ? ["INBOX"] : [] } });
           done[id] = { s: key, c: g.c, sub: g.sub, by: "openrouter", rv: g.low, t: now };
+          if (BACKEND === "blob") fellBack++;
           if (!g.low) count(key, g.c, g.sub);
           delete sent[id];
           byOpenRouter++;
           continue;
         } catch (err) {
           blob.log(`openrouter failed: ${String(err).slice(0, 200)}`);
+          stuck++;
           if (BACKEND === "openrouter") { sent[id] = { s: key, t: now, n: (s?.n || 0) + 1 }; continue; }
         }
       }
@@ -352,12 +358,25 @@ export default createSync({
       }
     }
 
-    // 6. Forget what's old; keep the sender memory bounded (your corrections are kept longest).
+    // 6. Text Elliot when sorting is falling back or failing (at most once a day for each).
+    const alerts = { ...(cp.alerts || {}) };
+    const alert = async (kind, message) => {
+      if (!ALERT_WEBHOOKS?.[kind] || now - (alerts[kind] || 0) < ALERT_EVERY_MS) return;
+      const r = await fetch(ALERT_WEBHOOKS[kind], { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message }) });
+      if (r.ok) alerts[kind] = now;
+      blob.log(`alert ${kind}: ${r.status}`);
+    };
+    if (fellBack) await alert("fallback", `Gmail sorter: Blob's classifier didn't sort ${fellBack} email(s) within 20 min (Blob credits may be out), so OpenRouter on your key is sorting them now. Ask Blob to switch the sorter to OpenRouter or your Claude plan.`);
+    if (stuck) await alert("stuck", `Gmail sorter: ${stuck} email(s) couldn't be sorted, by Blob's classifier or by OpenRouter (check the OpenRouter key's credit). They wait in your inbox and get retried.`);
+    if (!OPENROUTER_MODEL && BACKEND === "blob" && Object.values(sent).some((v) => v.n >= MAX_ATTEMPTS && now - v.t > RETRY_AFTER_MS))
+      await alert("stuck", "Gmail sorter: Blob's classifier stopped sorting new emails (Blob credits may be out). They wait in your inbox.");
+
+    // 7. Forget what's old; keep the sender memory bounded (your corrections are kept longest).
     for (const m of [sent, done]) for (const [k, v] of Object.entries(m)) if (now - v.t > KEEP_MS) delete m[k];
     const keys = Object.keys(senders);
     if (keys.length > MAX_SENDERS) keys.sort((a, b) => (senders[a].fixed - senders[b].fixed) || senders[a].t - senders[b].t).slice(0, keys.length - MAX_SENDERS).forEach((k) => delete senders[k]);
 
     blob.log(`new ${candidates.size}, to classifier ${batch.length}, queued ${queue.length}, by sender memory ${byMemory}, by openrouter ${byOpenRouter}, corrections ${corrections.size}, senders known ${Object.keys(senders).length}`);
-    await blob.saveCheckpoint({ historyId, sent, done, senders, fixes, lastSweep, queue: queue.slice(0, 500) });
+    await blob.saveCheckpoint({ historyId, sent, done, senders, fixes, alerts, lastSweep, queue: queue.slice(0, 500) });
   },
 });

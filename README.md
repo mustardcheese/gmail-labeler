@@ -214,7 +214,10 @@ to run it, switched by asking Blob:
 
 With an OpenRouter key set up, Blob mode also falls back to OpenRouter for any
 email the automation hasn't sorted within 20 minutes (for example, when Blob
-credits run out), so mail keeps getting sorted either way.
+credits run out), so mail keeps getting sorted either way. When that happens, or when both fail,
+two Blob automations named as the alert ("Gmail sorter: Blob credits may be
+out…", "Gmail sorter: new emails aren't getting sorted…") text you, at most
+once a day each. They run no model, so they work with Blob credits out.
 
 After editing `prompts/categories.md`, rebuild the function and ask Blob to
 deploy it (`blob/build.sh` inlines the categories). New labels are created

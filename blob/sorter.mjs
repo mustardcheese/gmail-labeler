@@ -63,6 +63,18 @@ const body = (r) => (r && typeof r === "object" && "data" in r && !("messages" i
 const header = (msg, name) => (msg.payload?.headers || []).find((h) => h.name.toLowerCase() === name)?.value || "";
 const clean = (t, n) => (t || "").replace(/[\u034f\u200b-\u200f\u2060\ufeff\u00ad]/g, "").replace(/\s+/g, " ").trim().slice(0, n);
 const senderKey = (from) => ((from.match(/<([^>]+)>/) || [, from])[1] || "").trim().toLowerCase();
+const FORWARDER = "eday34@gatech.edu";
+// Georgia Tech mail reaches Gmail as "FW: ..." from his GT address (a Power Automate flow in his
+// GT Outlook forwards each email). Sort it as from its original sender, with the original subject.
+const origin = (msg) => {
+  const from = header(msg, "from"), subject = header(msg, "subject"), snippet = msg.snippet || "";
+  if (senderKey(from) !== FORWARDER || !/^\s*(fw|fwd):/i.test(subject)) return { from, subject, snippet };
+  const sn = clean(snippet, 1000);
+  const m = sn.match(/From:\s*(.+?)\s+Sent:/);
+  const subj = subject.replace(/^\s*(fw|fwd):\s*/i, "");
+  const rest = sn.replace(/^.*?Subject:\s*/, "").replace(subj, "").replace(/You don't often get email from \S+\s*(Learn why this is important)?/, "").trim();
+  return { from: m ? m[1] : from, subject: subj, snippet: rest || sn };
+};
 const searchName = (n) => n.toLowerCase().replace(/[\/ ]/g, "-");
 const fixLine = (f) => `${f.from} | ${f.subject} -> ${f.now}${f.was ? ` (was ${f.was})` : ""}`;
 const show = (c, sub) => (c === OTHER ? "Inbox (personal)" : sub ? `${c}/${sub}` : c);
@@ -200,9 +212,9 @@ export default createSync({
         const msg = await gmail(blob, "get", `/messages/${m.id}`, { params: { format: "metadata", metadataHeaders: ["From", "Subject"] } });
         const { cat, sub } = readLabels(msg.labelIds || []);
         if (!cat) continue;
-        const from = header(msg, "from");
+        const o = origin(msg), from = o.from;
         senders[senderKey(from)] = { c: cat, sub, n: SHORTCUT_AFTER, fixed: true, t: now };
-        fixes.push({ from: clean(from, 60), subject: clean(header(msg, "subject"), 80), now: show(cat, sub) });
+        fixes.push({ from: clean(from, 60), subject: clean(o.subject, 80), now: show(cat, sub) });
       }
       if (fixes.length) blob.log(`rebuilt ${fixes.length} corrections from Gmail`);
     }
@@ -261,14 +273,14 @@ export default createSync({
         // You moved it to a parent label alone: keep the sub-label it already had there, if any.
         sub = readLabels(msg.labelIds || []).cat === cat ? readLabels(msg.labelIds || []).sub : null;
       }
-      const from = header(msg, "from");
+      const o = origin(msg), from = o.from;
       const key = senderKey(from);
       const keep = new Set(labelsFor(cat, sub));
       const remove = [...(msg.labelIds || [])].filter((l) => (ourIds.has(l) || l === seenId || l === reviewId) && !keep.has(l));
       const archive = cat !== OTHER && catByName[cat].archive;
       if (archive) remove.push("INBOX");
       await gmail(blob, "post", `/messages/${id}/modify`, { data: { addLabelIds: [...keep, correctedId], removeLabelIds: remove } });
-      fixes.push({ from: clean(from, 60), subject: clean(header(msg, "subject"), 80), was: show(d.c, d.sub), now: show(cat, sub), t: now });
+      fixes.push({ from: clean(from, 60), subject: clean(o.subject, 80), was: show(d.c, d.sub), now: show(cat, sub), t: now });
       senders[key] = { c: cat, sub, n: SHORTCUT_AFTER, fixed: true, t: now };
       done[id] = { ...d, c: cat, sub, by: "you", rv: false, t: now };
       blob.log(`correction: ${key} ${show(d.c, d.sub)} -> ${show(cat, sub)}`);
@@ -298,7 +310,7 @@ export default createSync({
       } catch { continue; } // deleted since
       const l = msg.labelIds || [];
       if (!l.includes("INBOX") || l.includes(seenId) || l.some((x) => ourIds.has(x))) { delete sent[id]; continue; }
-      const from = header(msg, "from");
+      const o = origin(msg), from = o.from;
       const key = senderKey(from);
       const mem = senders[key];
       const cat = mem && (mem.c === OTHER ? { name: OTHER, subs: [], archive: false } : catByName[mem.c]);
@@ -311,7 +323,7 @@ export default createSync({
         blob.log(`memory: ${key} -> ${show(mem.c, mem.sub)}`);
         continue;
       }
-      const e = { messageId: id, from: clean(from, 90), subject: clean(header(msg, "subject"), 140), snippet: clean(msg.snippet, 150) };
+      const e = { messageId: id, from: clean(from, 90), subject: clean(o.subject, 140), snippet: clean(o.snippet, 150) };
       if (mem) e.senderBefore = `${show(mem.c, mem.sub)}${mem.fixed ? " (Elliot's correction)" : ` x${mem.n}`}`;
       if (OPENROUTER_MODEL && (BACKEND === "openrouter" || s)) {
         // OpenRouter sorts it: always in openrouter mode, or as the fallback for an email
